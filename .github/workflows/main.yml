@@ -1,0 +1,58 @@
+name: Fix SDK, Sign and Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Unzip, Fix minSdk and Create Keystore
+      run: |
+        unzip -q dec-1-2026-1-17-23-am.zip -d extracted
+        PROJ_DIR=$(find extracted -name "settings.gradle*" -printf "%h\n" | head -n 1)
+        echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
+
+        # خفض minSdk ليعمل على جميع هواتف الأندرويد
+        find "$PROJ_DIR" -name "build.gradle*" -exec sed -i -E 's/minSdk\s*=?\s*[0-9]+/minSdk = 24/g' {} +
+
+        # إنشاء مفتاح توقيع موحد
+        keytool -genkey -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+        
+        KEY_FILES=$(grep -rhoE '[a-zA-Z0-9_./-]+\.(jks|keystore)' "$PROJ_DIR" | sort -u)
+        for kf in $KEY_FILES; do
+          TARGET="$PROJ_DIR/app/$(basename "$kf")"
+          mkdir -p "$(dirname "$TARGET")"
+          cp debug.keystore "$TARGET" || true
+          cp debug.keystore "$PROJ_DIR/$(basename "$kf")" || true
+        done
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v4
+
+    - name: Build Debug APK
+      working-directory: ${{ env.PROJ_DIR }}
+      run: gradle assembleDebug
+
+    - name: Properly Sign APK with apksigner
+      run: |
+        APKSIGNER=$(find $ANDROID_HOME/build-tools -name "apksigner" | sort -V | tail -n 1)
+        RAW_APK="${{ env.PROJ_DIR }}/app/build/outputs/apk/debug/app-debug.apk"
+        $APKSIGNER sign --ks debug.keystore --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out app-ready.apk "$RAW_APK"
+
+    - name: Upload Ready APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: app-ready
+        path: app-ready.apk
